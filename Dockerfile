@@ -16,7 +16,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Stage 1: Build Go Binary ──────────────────────────────────────────────────
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 ARG TARGETARCH
 
 RUN apk add --no-cache ca-certificates tzdata
