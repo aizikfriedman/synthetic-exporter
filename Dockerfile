@@ -56,7 +56,7 @@ RUN npm install --omit=dev --no-audit --no-fund playwright@1.60.0 && \
 # ubuntu:24.04 (Noble Numbat) provides native multi-arch support (amd64+arm64).
 # We install Chromium and its dependencies from Ubuntu's repos, which ship
 # native arm64 binaries — unlike the Microsoft Playwright image (amd64-only).
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 # Prevent interactive prompts during apt installs.
 ENV DEBIAN_FRONTEND=noninteractive
