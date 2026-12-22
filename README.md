@@ -3,6 +3,7 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/aizikfriedman/synthetic-exporter)](https://github.com/aizikfriedman/synthetic-exporter)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/aizikfriedman/synthetic-exporter/ci.yml?branch=main)](https://github.com/aizikfriedman/synthetic-exporter/actions)
 [![Release](https://img.shields.io/github/v/release/aizikfriedman/synthetic-exporter)](https://github.com/aizikfriedman/synthetic-exporter/releases)
+[![Docker Hub](https://img.shields.io/docker/v/aizikfriedman/synthetic-exporter?label=Docker%20Hub&logo=docker)](https://hub.docker.com/r/aizikfriedman/synthetic-exporter)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A synthetic monitoring exporter written in **Go**, designed to integrate with existing Prometheus-based monitoring stacks. It performs API HTTP status checks, TLS certificate expiration checks, and multi-step **headless browser UI scenarios** using **Playwright for Go**, exposing the results as Prometheus metrics.
@@ -167,7 +168,7 @@ scenarios:
 
 ### 1. Running Locally
 
-Ensure you have **Go 1.22+** installed:
+Ensure you have **Go 1.26+** installed:
 
 ```bash
 # Clone repository
@@ -241,18 +242,16 @@ The exporter uses a background worker pattern with concurrent API checks and seq
 
 ## Docker Architecture & Process Management
 
-The Dockerfile uses a multi-stage build:
+The Dockerfile uses a 3-stage multi-arch (`linux/amd64`, `linux/arm64`) build:
 
-1. **Multi-Stage Build**: Compiles a static Go binary using `golang:1.22-alpine` (`CGO_ENABLED=0`).
-2. **Playwright Runtime**: Uses `mcr.microsoft.com/playwright:v1.47.0-noble` with Chromium dependencies and system libraries included.
-3. **Process Management**: `dumb-init` runs as PID 1 to reap orphaned processes and forward Linux signals such as `SIGTERM` and `SIGINT`.
-4. **Non-Root Execution**: The exporter runs under the `exporter` user (`uid 10001`).
+1. **Go Builder**: Compiles a static Go binary using `golang:1.26-alpine` (`CGO_ENABLED=0`).
+2. **Driver Builder**: Installs the Playwright Node driver (`1.60.0`) in a separate `node:22-slim` stage so `npm` and its build toolchain are excluded from the final image.
+3. **Runtime**: Uses `ubuntu:24.04` with native Chromium, `nodejs`, and system libraries for both amd64 and arm64.
+4. **Process Management**: `dumb-init` runs as PID 1 to reap orphaned processes and forward Linux signals (`SIGTERM`, `SIGINT`) for graceful shutdown.
+5. **Non-Root Execution**: The exporter runs under the `exporter` user (`uid 10001`).
 
 ---
 
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
-
-```
-```
