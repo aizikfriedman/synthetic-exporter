@@ -2,21 +2,24 @@
 # Multi-stage Dockerfile for the All-in-One Synthetic Exporter
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# Stage 1 — Builder
+# Stage 1 — Go Builder
 #   Uses the official Go toolchain to compile a statically linked binary.
 #
-# Stage 2 — Runner
-#   Uses ubuntu:24.04 (multi-arch: amd64 + arm64) with Chromium and all
+# Stage 2 — Driver Builder
+#   Installs the Playwright Node driver package via npm so npm is NOT shipped
+#   in the final runtime image.
+#
+# Stage 3 — Runner
+#   Uses ubuntu:24.04 (multi-arch: amd64 + arm64) with Chromium, Node.js, and
 #   system dependencies installed manually.  dumb-init is added as PID 1
 #   to properly reap zombie Chrome/Chromium child processes.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# ── Stage 1: Build ────────────────────────────────────────────────────────────
+# ── Stage 1: Build Go Binary ──────────────────────────────────────────────────
 FROM golang:1.26-alpine AS builder
 ARG TARGETARCH
 
-# Install git (required by `go mod download` for VCS-based modules).
-RUN apk add --no-cache git ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata
 
 WORKDIR /src
 
@@ -25,7 +28,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 # Copy source and compile.
-COPY . .
+COPY main.go ./
 
 # CGO_ENABLED=0 produces a fully static binary that runs in a distro-less or
 # minimal container without glibc.
@@ -37,7 +40,19 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
       ./main.go
 
 
-# ── Stage 2: Runtime ──────────────────────────────────────────────────────────
+# ── Stage 2: Pre-seed Playwright-Go Driver ────────────────────────────────────
+# Pre-seed the Playwright-Go driver cache to bypass the broken Azure CDN on ARM64.
+# playwright-go v0.6000.0 looks for driver v1.60.0.
+# Running npm in a dedicated build stage keeps npm and its build toolchain out
+# of the final runtime image.
+FROM node:22-slim AS driver-builder
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+WORKDIR /driver
+RUN npm install --omit=dev --no-audit --no-fund playwright@1.60.0 && \
+    ln -s node_modules/playwright package
+
+
+# ── Stage 3: Runtime ──────────────────────────────────────────────────────────
 # ubuntu:24.04 (Noble Numbat) provides native multi-arch support (amd64+arm64).
 # We install Chromium and its dependencies from Ubuntu's repos, which ship
 # native arm64 binaries — unlike the Microsoft Playwright image (amd64-only).
@@ -48,7 +63,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # ── Install Chromium, Node.js, dumb-init, and all browser dependencies ────────
 # chromium-browser from Ubuntu repos ships native arm64 binaries.
-# Node.js is required by the Playwright driver.
+# Node.js is required by the Playwright driver (npm is NOT needed at runtime).
 # dumb-init provides proper PID-1 signal forwarding & zombie reaping.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -72,7 +87,6 @@ RUN apt-get update && \
       libatspi2.0-0 \
       xdg-utils \
       nodejs \
-      npm \
       dumb-init \
       libxfixes3 \
       ca-certificates \
@@ -80,16 +94,12 @@ RUN apt-get update && \
 
 # Non-root user for security hardening.
 RUN groupadd --gid 10001 exporter && \
-    useradd  --uid 10001 --gid exporter --shell /sbin/nologin -m exporter
-
-# Pre-seed the Playwright-Go driver cache to bypass the broken Azure CDN.
-# playwright-go v0.6000.0 looks for driver v1.60.0.
-# npm install fetches the driver and dependencies, and we symlink it to "package" for playwright-go.
-RUN mkdir -p /home/exporter/.cache/ms-playwright-go/1.60.0 && \
-    cd /home/exporter/.cache/ms-playwright-go/1.60.0 && \
-    npm install playwright@1.60.0 && \
-    ln -s node_modules/playwright package && \
+    useradd  --uid 10001 --gid exporter --shell /sbin/nologin -m exporter && \
+    mkdir -p /home/exporter/.cache/ms-playwright-go && \
     chown -R exporter:exporter /home/exporter/.cache
+
+# Copy pre-seeded Playwright driver from stage 2.
+COPY --from=driver-builder --chown=exporter:exporter /driver /home/exporter/.cache/ms-playwright-go/1.60.0
 
 WORKDIR /app
 
