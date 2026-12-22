@@ -16,7 +16,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Stage 1: Build Go Binary ──────────────────────────────────────────────────
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 ARG TARGETARCH
 
 RUN apk add --no-cache ca-certificates tzdata
@@ -45,7 +45,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
 # playwright-go v0.6000.0 looks for driver v1.60.0.
 # Running npm in a dedicated build stage keeps npm and its build toolchain out
 # of the final runtime image.
-FROM node:22-slim AS driver-builder
+FROM node:26-slim AS driver-builder
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 WORKDIR /driver
 RUN npm install --omit=dev --no-audit --no-fund playwright@1.60.0 && \
@@ -56,7 +56,7 @@ RUN npm install --omit=dev --no-audit --no-fund playwright@1.60.0 && \
 # ubuntu:24.04 (Noble Numbat) provides native multi-arch support (amd64+arm64).
 # We install Chromium and its dependencies from Ubuntu's repos, which ship
 # native arm64 binaries — unlike the Microsoft Playwright image (amd64-only).
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 # Prevent interactive prompts during apt installs.
 ENV DEBIAN_FRONTEND=noninteractive
