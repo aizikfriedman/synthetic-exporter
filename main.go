@@ -6,15 +6,20 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/playwright-community/playwright-go"
@@ -127,21 +132,32 @@ func newMetrics(reg *prometheus.Registry) *metrics {
 
 // ─── HTTP / SSL Checks ────────────────────────────────────────────────────────
 
-// checkAPIEndpoints performs an HTTP GET against every configured endpoint
-// concurrently using a sync.WaitGroup.  Each goroutine records the response
-// status code and TLS certificate expiry.  Custom headers from the config
-// are attached when present; a nil or empty Headers map is handled gracefully.
-func checkAPIEndpoints(cfg *Config, m *metrics) {
+// newHTTPClient returns a reusable HTTP client configured for synthetic API
+// checks with explicit TLS verification, connection pooling, and no redirects.
+func newHTTPClient() *http.Client {
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: false},
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: false},
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     90 * time.Second,
 	}
-	client := &http.Client{
+	return &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: transport,
 		// Do NOT follow redirects so we capture the first status code.
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+}
+
+// checkAPIEndpoints performs an HTTP GET against every configured endpoint
+// concurrently using a sync.WaitGroup.  Each goroutine records the response
+// status code and TLS certificate expiry.  Custom headers from the config
+// are attached when present; a nil or empty Headers map is handled gracefully.
+func checkAPIEndpoints(ctx context.Context, client *http.Client, cfg *Config, m *metrics) {
+	if len(cfg.APIEndpoints) == 0 {
+		return
 	}
 
 	var wg sync.WaitGroup
@@ -151,7 +167,7 @@ func checkAPIEndpoints(cfg *Config, m *metrics) {
 		go func(ep APIEndpoint) {
 			defer wg.Done()
 
-			req, err := http.NewRequest("GET", ep.URL, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.URL, nil)
 			if err != nil {
 				slog.Error("Failed to create HTTP request", "endpoint", ep.URL, "error", err)
 				m.httpStatusCode.WithLabelValues(cfg.Service, ep.URL).Set(-1)
@@ -172,7 +188,11 @@ func checkAPIEndpoints(cfg *Config, m *metrics) {
 				m.sslCertExpiryTimestamp.WithLabelValues(cfg.Service, ep.URL).Set(-1)
 				return
 			}
-			defer resp.Body.Close()
+			defer func() {
+				// Drain up to 1 MiB so the underlying TCP connection can be reused.
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
+			}()
 
 			m.httpStatusCode.WithLabelValues(cfg.Service, ep.URL).Set(float64(resp.StatusCode))
 			slog.Info("HTTP check", "endpoint", ep.URL, "status", resp.StatusCode)
@@ -350,6 +370,41 @@ func executeStep(page playwright.Page, step UIStep) error {
 
 // ─── Config Loading ───────────────────────────────────────────────────────────
 
+var validStepActions = map[string]struct{}{
+	"goto":              {},
+	"fill":              {},
+	"click":             {},
+	"wait_for_selector": {},
+	"screenshot":        {},
+}
+
+func validateConfig(cfg *Config) error {
+	if strings.TrimSpace(cfg.Service) == "" {
+		return fmt.Errorf("config must specify a non-empty service")
+	}
+	for i, ep := range cfg.APIEndpoints {
+		if strings.TrimSpace(ep.URL) == "" {
+			return fmt.Errorf("api_endpoints[%d]: url must not be empty", i)
+		}
+	}
+	seenScenarios := make(map[string]struct{}, len(cfg.Scenarios))
+	for i, sc := range cfg.Scenarios {
+		if strings.TrimSpace(sc.Name) == "" {
+			return fmt.Errorf("scenarios[%d]: name must not be empty", i)
+		}
+		if _, exists := seenScenarios[sc.Name]; exists {
+			return fmt.Errorf("scenarios[%d]: duplicate scenario name %q", i, sc.Name)
+		}
+		seenScenarios[sc.Name] = struct{}{}
+		for j, step := range sc.Steps {
+			if _, ok := validStepActions[strings.ToLower(step.Action)]; !ok {
+				return fmt.Errorf("scenarios[%d].steps[%d] (%q): unsupported action %q", i, j, step.Name, step.Action)
+			}
+		}
+	}
+	return nil
+}
+
 func loadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -359,8 +414,8 @@ func loadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing YAML config: %w", err)
 	}
-	if cfg.Service == "" {
-		return nil, fmt.Errorf("config must specify a non-empty service")
+	if err := validateConfig(&cfg); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }
@@ -371,21 +426,54 @@ func loadConfig(path string) (*Config, error) {
 // background, updating Prometheus metrics in-place.  This decouples test
 // execution from the /metrics scrape path, eliminating race conditions and
 // scrape timeouts caused by on-demand browser launches.
-func runBackgroundChecks(cfg *Config, m *metrics, interval time.Duration) {
+func runBackgroundChecks(ctx context.Context, client *http.Client, cfg *Config, m *metrics, interval time.Duration) {
 	// Run checks immediately on startup so metrics are populated before
 	// the first Prometheus scrape arrives.
 	slog.Info("Running initial synthetic checks")
-	checkAPIEndpoints(cfg, m)
+	checkAPIEndpoints(ctx, client, cfg, m)
+	if ctx.Err() != nil {
+		return
+	}
 	runUIScenarios(cfg, m)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		slog.Info("Tick: running synthetic checks", "interval", interval.String())
-		checkAPIEndpoints(cfg, m)
-		runUIScenarios(cfg, m)
+	for {
+		select {
+		case <-ctx.Done():
+			slog.Info("Background worker stopping")
+			return
+		case <-ticker.C:
+			slog.Info("Tick: running synthetic checks", "interval", interval.String())
+			checkAPIEndpoints(ctx, client, cfg, m)
+			if ctx.Err() != nil {
+				return
+			}
+			runUIScenarios(cfg, m)
+		}
 	}
+}
+
+// newMux builds the HTTP request multiplexer for /metrics, /healthz, and /.
+func newMux(cfg *Config, reg *prometheus.Registry) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{
+		EnableOpenMetrics: true,
+		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
+	}))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "ok")
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `<html><head><title>Synthetic Exporter — %s</title></head>
+<body><h1>Synthetic Exporter</h1>
+<p>Service: <strong>%s</strong></p>
+<p><a href="/metrics">Metrics</a> | <a href="/healthz">Health</a></p>
+</body></html>`, cfg.Service, cfg.Service)
+	})
+	return mux
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -412,52 +500,64 @@ func main() {
 		"scenarios", len(cfg.Scenarios),
 	)
 
-	// Install Playwright browsers exactly once at startup.
+	// Install Playwright browsers only when UI scenarios are configured.
 	// Fail fast if the installation cannot complete.
-	slog.Info("Installing Playwright browsers (one-time setup)")
-	if err := playwright.Install(&playwright.RunOptions{Browsers: []string{"chromium"}}); err != nil {
-		slog.Error("Playwright browser installation failed", "error", err)
-		os.Exit(1)
+	if len(cfg.Scenarios) > 0 {
+		slog.Info("Installing Playwright browsers (one-time setup)")
+		if err := playwright.Install(&playwright.RunOptions{Browsers: []string{"chromium"}}); err != nil {
+			slog.Error("Playwright browser installation failed", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		slog.Info("No UI scenarios configured, skipping Playwright setup")
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	// Build a fresh non-default registry so we do not expose Go runtime metrics
 	// alongside synthetic metrics (keep the /metrics payload focused).
 	reg := prometheus.NewRegistry()
 	m := newMetrics(reg)
 
+	httpClient := newHTTPClient()
+	defer httpClient.CloseIdleConnections()
+
 	// Launch background worker that runs synthetic checks on a fixed interval.
 	// Prometheus scrapes will instantly return the latest cached metrics.
-	go runBackgroundChecks(cfg, m, *checkInterval)
-
-	// HTTP server
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{
-		EnableOpenMetrics: true,
-		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
-	}))
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "ok")
-	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `<html><head><title>Synthetic Exporter — %s</title></head>
-<body><h1>Synthetic Exporter</h1>
-<p>Service: <strong>%s</strong></p>
-<p><a href="/metrics">Metrics</a> | <a href="/healthz">Health</a></p>
-</body></html>`, cfg.Service, cfg.Service)
-	})
+	go runBackgroundChecks(ctx, httpClient, cfg, m, *checkInterval)
 
 	srv := &http.Server{
 		Addr:         *listenAddr,
-		Handler:      mux,
+		Handler:      newMux(cfg, reg),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
 
-	slog.Info("Synthetic exporter listening", "addr", *listenAddr, "metrics_path", "/metrics")
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		slog.Error("Server error", "error", err)
-		os.Exit(1)
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("Synthetic exporter listening", "addr", *listenAddr, "metrics_path", "/metrics")
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			slog.Error("Server error", "error", err)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		slog.Info("Shutdown signal received, draining HTTP server")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			slog.Error("Graceful shutdown failed", "error", err)
+			os.Exit(1)
+		}
+		slog.Info("Synthetic exporter stopped cleanly")
 	}
 }
