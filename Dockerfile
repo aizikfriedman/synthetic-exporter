@@ -45,7 +45,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
 # playwright-go v0.6000.0 looks for driver v1.60.0.
 # Running npm in a dedicated build stage keeps npm and its build toolchain out
 # of the final runtime image.
-FROM node:22-slim AS driver-builder
+FROM node:26-slim AS driver-builder
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 WORKDIR /driver
 RUN npm install --omit=dev --no-audit --no-fund playwright@1.60.0 && \
